@@ -404,10 +404,13 @@ class KeyListener:
         llm_instruction_keys = self.parse_key_combination(llm_instruction_key)
         text_cleanup_keys = self.parse_key_combination(text_cleanup_key)
         
-        self.main_key_chord = KeyChord(main_keys)
-        self.llm_key_chord = KeyChord(llm_keys)
-        self.llm_instruction_key_chord = KeyChord(llm_instruction_keys)
-        self.text_cleanup_chord = KeyChord(text_cleanup_keys)
+        # An empty chord matches every key press, so only create a chord
+        # when the configuration actually defines keys. None disables the
+        # shortcut entirely (see on_input_event).
+        self.main_key_chord = KeyChord(main_keys) if main_keys else None
+        self.llm_key_chord = KeyChord(llm_keys) if llm_keys else None
+        self.llm_instruction_key_chord = KeyChord(llm_instruction_keys) if llm_instruction_keys else None
+        self.text_cleanup_chord = KeyChord(text_cleanup_keys) if text_cleanup_keys else None
 
     def parse_key_combination(self, combination_string: str) -> Set[KeyCode | frozenset[KeyCode]]:
         """Parse a string representation of key combination into a set of KeyCodes."""
