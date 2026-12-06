@@ -215,14 +215,21 @@ class SettingsWindow(BaseWindow):
         if category == 'recording_options' and key == 'sound_device':
             combo = QComboBox()
             combo.setFont(QFont('Segoe UI', 11))
-            devices = self.get_available_sound_devices()
-            default_index = None  # Initialize default_index
-            
+            try:
+                devices = self.get_available_sound_devices()
+            except Exception as e:
+                ConfigManager.console_print(f"Error loading sound devices: {e}")
+                devices = []
+            default_index = None
+
             for device in devices:
                 combo.addItem(device['name'], device['index'])
-                if device['default']:
+                if device.get('default'):
                     default_index = device['index']
-            
+
+            if combo.count() == 0:
+                combo.addItem("(Aucun périphérique — branchez un micro ou redémarrez)", None)
+
             # Set current value if it exists, otherwise use default device if available
             if current_value is not None:
                 index = combo.findData(int(current_value))
@@ -441,8 +448,10 @@ class SettingsWindow(BaseWindow):
 
         # Special handling for sound device combo box
         if category == 'recording_options' and key == 'sound_device' and isinstance(widget, QComboBox):
-            value = widget.currentData()  # Get the device index
+            value = widget.currentData()  # Get the device index (None if placeholder only)
             ConfigManager.console_print(f"Saving sound device selection: {value} ({widget.currentText()})")
+            if value is None:
+                return  # Don't overwrite config when no device is available
         else:
             # Handle regular widgets
             value = self.get_widget_value_typed(widget, meta.get('type'))
@@ -789,25 +798,27 @@ class SettingsWindow(BaseWindow):
         """Get list of available sound devices that support recording."""
         try:
             devices = sd.query_devices()
+            default_in = None
+            try:
+                default_in = sd.default.device[0]
+            except Exception:
+                pass
             input_devices = []
             for i, device in enumerate(devices):
                 try:
-                    # Test if we can open an input stream with this device
+                    if device.get('max_input_channels', 0) < 1:
+                        continue
                     with sd.InputStream(device=i, channels=1, samplerate=16000, blocksize=1024):
-                        pass  # If we get here, the device works for recording
-                    
-                    if device['max_input_channels'] > 0:  # Only include input devices
-                        name = f"{i}: {device['name']}"
-                        input_devices.append({
-                            'index': i,
-                            'name': name,
-                            'channels': device['max_input_channels'],
-                            'default': device is sd.default.device[0]
-                        })
-                except sd.PortAudioError as e:
-                    # ConfigManager.console_print(f"Device {i}: {device['name']} not suitable for recording: {str(e)}")
+                        pass
+                    name = f"{i}: {device.get('name', '?')}"
+                    input_devices.append({
+                        'index': i,
+                        'name': name,
+                        'channels': device.get('max_input_channels', 0),
+                        'default': (default_in is not None and i == default_in),
+                    })
+                except Exception:
                     continue
-                
             return input_devices
         except Exception as e:
             ConfigManager.console_print(f"Error getting sound devices: {str(e)}")

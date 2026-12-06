@@ -14,6 +14,118 @@ from utils import ConfigManager
 from media_controller import MediaController
 
 
+def _get_fallback_input_devices(preferred):
+    """Build list of input device indices to try. None = system default (try first when in fallback)."""
+    devices_to_try = []
+    if preferred is not None:
+        devices_to_try.append(preferred)
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and default_in >= 0 and default_in not in devices_to_try:
+            devices_to_try.append(default_in)
+    except Exception:
+        pass
+    try:
+        n = len(sd.query_devices())
+        for i in range(n):
+            if i in devices_to_try:
+                continue
+            try:
+                d = sd.query_devices(i)
+                if d.get('max_input_channels', 0) > 0:
+                    devices_to_try.append(i)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if None not in devices_to_try:
+        devices_to_try.append(None)
+    return devices_to_try
+
+
+def _get_fallback_only_devices():
+    """After refresh: try None first (system default), then default index, then others."""
+    out = [None]
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and default_in >= 0:
+            out.append(default_in)
+    except Exception:
+        pass
+    try:
+        n = len(sd.query_devices())
+        for i in range(n):
+            if i in out:
+                continue
+            try:
+                d = sd.query_devices(i)
+                if d.get('max_input_channels', 0) > 0:
+                    out.append(i)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _get_fallback_after_refresh():
+    """Liste d’indices à essayer après rafraîchissement PortAudio (sans None, plus sûr sous Windows)."""
+    out = []
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and default_in >= 0:
+            out.append(default_in)
+    except Exception:
+        pass
+    try:
+        n = len(sd.query_devices())
+        for i in range(n):
+            if i in out:
+                continue
+            try:
+                d = sd.query_devices(i)
+                if d.get('max_input_channels', 0) > 0:
+                    out.append(i)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _get_openable_input_devices(sample_rate=16000):
+    """Return list of device indices we can actually open (no None: after refresh, None -> -1 and crashes on Windows)."""
+    candidates = []
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and default_in >= 0:
+            candidates.append(default_in)
+    except Exception:
+        pass
+    try:
+        n = len(sd.query_devices())
+        for i in range(n):
+            if i in candidates:
+                continue
+            try:
+                d = sd.query_devices(i)
+                if d.get('max_input_channels', 0) > 0:
+                    candidates.append(i)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    openable = []
+    for dev in candidates:
+        try:
+            with sd.InputStream(device=dev, channels=1, samplerate=sample_rate, blocksize=1024):
+                pass
+            openable.append(dev)
+        except Exception:
+            pass
+    return openable
+
+
 class ResultThread(QThread):
     """
     A thread class for handling audio recording, transcription, and result processing.
@@ -161,10 +273,10 @@ class ResultThread(QThread):
         initial_frames_to_skip = int(0.15 * self.sample_rate / frame_size)
 
         vad = None
+        speech_detected = False
+        silent_frame_count = 0
         if recording_mode in ('voice_activity_detection', 'continuous'):
             vad = webrtcvad.Vad(2)
-            speech_detected = False
-            silent_frame_count = 0
 
         audio_buffer = deque(maxlen=frame_size)
         recording = []
@@ -177,51 +289,119 @@ class ResultThread(QThread):
             audio_buffer.extend(indata[:, 0])
             data_ready.set()
 
-        with sd.InputStream(samplerate=self.sample_rate, channels=1, dtype='int16',
-                            blocksize=frame_size, device=recording_options.get('sound_device'),
-                            callback=audio_callback):
-            while self.is_running and self.is_recording:
-                data_ready.wait()
-                data_ready.clear()
+        preferred_device = recording_options.get('sound_device')
 
-                if len(audio_buffer) < frame_size:
+        def _try_record(device_to_use):
+            nonlocal initial_frames_to_skip, last_speech_time, silent_frame_count, speech_detected
+            with sd.InputStream(
+                    samplerate=self.sample_rate,
+                    channels=1,
+                    dtype='int16',
+                    blocksize=frame_size,
+                    device=device_to_use,
+                    callback=audio_callback,
+            ):
+                while self.is_running and self.is_recording:
+                    data_ready.wait()
+                    data_ready.clear()
+
+                    if len(audio_buffer) < frame_size:
+                        continue
+
+                    frame = np.array(list(audio_buffer), dtype=np.int16)
+                    audio_buffer.clear()
+                    recording.extend(frame)
+
+                    if initial_frames_to_skip > 0:
+                        initial_frames_to_skip -= 1
+                        continue
+
+                    if recording_mode == 'voice_activity_detection' or recording_mode == 'continuous':
+                        if vad and vad.is_speech(frame.tobytes(), self.sample_rate):
+                            last_speech_time = time.time()
+                            if recording_mode == 'continuous':
+                                silent_frame_count = 0
+                            if not speech_detected:
+                                ConfigManager.console_print("Speech detected.")
+                                speech_detected = True
+                        else:
+                            if recording_mode == 'continuous':
+                                silent_frame_count += 1
+
+                    if (recording_mode == 'continuous' and
+                        continuous_timeout > 0 and
+                        time.time() - last_speech_time > continuous_timeout):
+                        ConfigManager.console_print(f"[DEBUG] No audio detected for {continuous_timeout} seconds. Stopping continuous recording.")
+                        self.is_running = False
+                        self.is_recording = False
+                        self.statusSignal.emit('idle', False)
+                        return 'timeout'
+
+                    if recording_mode == 'voice_activity_detection' or recording_mode == 'continuous':
+                        if speech_detected and silent_frame_count > silence_frames:
+                            break
+
+        last_error = None
+        recording_done = False
+
+        # Phase 1 : essayer le micro configuré (si défini)
+        if preferred_device is not None:
+            try:
+                ret = _try_record(preferred_device)
+                if ret == 'timeout':
+                    return None
+                recording_done = True
+            except Exception as e:
+                last_error = e
+                ConfigManager.console_print(
+                    "Micro configuré indisponible, rafraîchissement de la liste des périphériques…"
+                )
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception as ex:
+                    ConfigManager.console_print(f"Rafraîchissement PortAudio: {ex}")
+                # Réessayer d’abord le micro configuré (il peut être revenu au même index après rebranchement)
+                try:
+                    ret = _try_record(preferred_device)
+                    if ret == 'timeout':
+                        return None
+                    recording_done = True
+                    ConfigManager.console_print("Micro configuré à nouveau disponible.")
+                except Exception as e2:
+                    last_error = e2
+                # Sinon utiliser un périphérique qu’on peut ouvrir (vraiment un autre device)
+                if not recording_done:
+                    devices_to_try = _get_openable_input_devices(self.sample_rate)
+                    for device_to_use in devices_to_try:
+                        try:
+                            ret = _try_record(device_to_use)
+                            if ret == 'timeout':
+                                return None
+                            recording_done = True
+                            break
+                        except Exception as e:
+                            last_error = e
+                            continue
+
+        # Si pas de micro configuré, essayer défaut + tous les périphériques d’entrée
+        if not recording_done and preferred_device is None:
+            devices_to_try = _get_fallback_input_devices(None)
+            for device_to_use in devices_to_try:
+                try:
+                    ret = _try_record(device_to_use)
+                    if ret == 'timeout':
+                        return None
+                    recording_done = True
+                    break
+                except Exception as e:
+                    last_error = e
                     continue
 
-                frame = np.array(list(audio_buffer), dtype=np.int16)
-                audio_buffer.clear()
-                recording.extend(frame)
-
-                if initial_frames_to_skip > 0:
-                    initial_frames_to_skip -= 1
-                    continue
-
-                # Check for speech in the current frame
-                if recording_mode == 'voice_activity_detection' or recording_mode == 'continuous':
-                    if vad and vad.is_speech(frame.tobytes(), self.sample_rate):
-                        last_speech_time = time.time()  # Update the last speech time
-                        if recording_mode == 'continuous':
-                            silent_frame_count = 0
-                        if not speech_detected:
-                            ConfigManager.console_print("Speech detected.")
-                            speech_detected = True
-                    else:
-                        if recording_mode == 'continuous':  
-                            silent_frame_count += 1
-
-                # Check for continuous mode silence timeout
-                if (recording_mode == 'continuous' and 
-                    continuous_timeout > 0 and 
-                    time.time() - last_speech_time > continuous_timeout):
-                    ConfigManager.console_print(f"[DEBUG] No audio detected for {continuous_timeout} seconds. Stopping continuous recording.")
-                    self.is_running = False  # Stop the entire thread
-                    self.is_recording = False  # Stop recording
-                    self.statusSignal.emit('idle', False)  # Update status window
-                    return None  # Return None to skip transcription
-
-                # Check for normal silence detection
-                if recording_mode == 'voice_activity_detection' or recording_mode == 'continuous':
-                    if speech_detected and silent_frame_count > silence_frames:
-                        break
+        if not recording_done:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("Aucun périphérique d'entrée audio disponible.")
 
         audio_data = np.array(recording, dtype=np.int16)
         duration = len(audio_data) / self.sample_rate
